@@ -82,7 +82,7 @@ endpoint 必须在容器网络中可达；在 VPC 外运行时应使用对应公
 | 变量 | 适用任务 | 默认值 / 作用 |
 | --- | --- | --- |
 | `OSS_RESULTS_PREFIX` | 全部 | manifest 存放前缀；原始转换默认 `hpc-imz-to-zarr`，上传后预览默认 `hpc-preview`，预处理默认 `hpc-algorithm`，Zarr UMAP 默认 `hpc-clustering`。传非空相对 key，**不控制计算结果输出路径** |
-| `WORK_ROOT` | 全部 | 本地工作目录父目录，默认 `/tmp`；自定义时使用可写的绝对路径 |
+| `WORK_ROOT` | 全部 | 本地工作目录父目录，默认 `/tmp`；自定义时使用作业临时存储上可写的绝对路径 |
 | `HPC_ATTEMPT_ID` | 全部 | 后端为每次执行生成的唯一标识，1–128 字符；写入 manifest、回调和日志。未提供时容器自动生成，生产接入应显式传入并持久化 |
 | `HPC_TIMEOUTS` | 全部 | 可选 JSON 对象，按秒覆盖网络和收尾预算；见下文。非法配置返回 `64` |
 | `RAW_CONVERT_FC_CALLBACK_URL` | 原始转换 | 完整回调 URL；不设则不回调。沿用 FC 原始转换回调配置，可接主服务 `/callback/algorithm_callback` |
@@ -96,11 +96,13 @@ endpoint 必须在容器网络中可达；在 VPC 外运行时应使用对应公
 | `UMAP_FULL_MATRIX_MB` | UMAP | 拟合矩阵预算，单位 MiB；正整数时覆盖自动预算，未设或非正值时按内存自动计算。不是容器总内存限制，通常无需设置 |
 | `OSS_DOWNLOAD_EXCLUDE_ARRAYS` | UMAP | 默认 `ion_image/intensity`，跳过该数组的数据块以减少下载，仍保留元数据。逗号分隔多个数组路径；设为空字符串则完整下载 |
 
-四个启动命令内部均先启动独立监督进程，不需要更换命令。默认期限：单请求传输无进度 `60` 秒，小请求 `30` 秒，manifest `60` 秒，回调 `30` 秒，失败 OSS 清理 `120` 秒，本地清理 `60` 秒，主流程返回后的退出宽限 `30` 秒，终止信号宽限 `10` 秒。正常完成立即继续，不等待预算耗尽；计算没有额外总时限，MassFlow 默认 600 秒停滞策略不变，内部无限 `join()` 仍需框架侧修复。
+四个启动命令内部均先启动独立监督进程。默认期限为单请求传输无进度 `60` 秒、小请求 `30` 秒、manifest `60` 秒、回调 `30` 秒、工作进程返回后的退出宽限 `30` 秒和终止信号宽限 `10` 秒。计算没有额外总时限。MassFlow 默认停滞阈值为 `600` 秒，内部无限 `join()` 仍需框架侧修复。
 
-`HPC_TIMEOUTS` 可按需传入部分字段，例如 `{"transfer":60,"request":30,"cleanup":120}`；支持 `transfer`、`request`、`manifest`、`callback`、`cleanup`、`local_cleanup`、`exit`、`terminate`，所有值必须为有限正数。INSTANT 的环境变量数量与单值长度限制仍适用。
+`HPC_TIMEOUTS` 可按需传入部分字段，例如 `{"transfer":60,"request":30}`。支持 `transfer`、`request`、`manifest`、`callback`、`exit`、`terminate`，值必须为有限正数。传入旧的 `cleanup` 或 `local_cleanup` 时，脚本记录警告并忽略这两个字段。
 
-可恢复的 OSS 网络错误最多尝试 3 次（含首次），分页按单页请求计数，不叠加 SDK 迭代器重试。若调用无法自行返回而由监督进程强制结束工作进程，则终止本次业务执行，不重跑算法；确认原进程组停止后，最多启动一次仅上报和清理的收尾进程，已经开始过的阶段不会重新获得预算。无法确认写入进程已停止时，不执行 OSS 删除。
+可恢复的 OSS 网络错误最多尝试 3 次（含首次），分页按单页请求计数。监督进程在请求超时时终止工作进程组，可补做尚未开始的 manifest 上报和回调。确认写入进程组停止后，监督进程逐批删除失败任务独占前缀里的对象，直到 OSS 列举确认为空。清理没有独立的总时限，OSS 列举和删除仍使用单请求超时。可捕获的取消信号也走这条清理路径。
+
+INSTANT 批处理作业的本地工作目录随执行节点自动回收。若在宿主机或持久化挂载上运行，工作目录会保留在对应文件系统上。[平台说明](https://help.aliyun.com/zh/e-hpc/e-hpc-instant/user-guide/create-job)
 
 输出路径必须包含目录层级，例如 `processed/123.zarr` 或 `images/123`；拒绝 `processed`、`images` 这样的顶层前缀，以及包含本次输入或 manifest 的输出路径。路径校验无法确认旧对象所有权，调用方仍须保证每次执行的输出独占，UMAP 源 Zarr 也不得并发写入。
 
@@ -228,7 +230,7 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 输出与成功 manifest 已提交；之后回调、本地清理或退出异常不翻转业务成功，原因另记日志 |
+| `0` | 输出与成功 manifest 已提交，后续回调或退出异常记入日志 |
 | `2` | 计算管线失败；即使 manifest 也上传失败仍返回 2 |
 | `3` | 输出完整，但 manifest 上传失败或超时未确认；保留输出，需核对本次 manifest，不能直接重算或删除 |
 | `64` | 参数、配置 JSON 或必填环境变量校验失败 |
@@ -236,7 +238,9 @@ Zarr UMAP：hpc-clustering/<run_id>/manifest.json
 
 参数校验失败、容器启动失败、上报超时或进程被平台杀死时，可能没有 manifest，需结合平台状态和容器日志判断。失败清理只在本次任务开始发布后执行，不因输入下载或计算失败而删除尚未写入的输出前缀；UMAP 失败不删除源 Zarr。
 
-后端需关闭整单自动重试，并检查 OOM、强杀和取消等平台行为；本仓库提交辅助代码增加了 `124/130/137/143` 的退出规则，但不代表所有平台重试情形均已覆盖。平台巡检、JobId 持久化和遗留 OSS 清理由调用方仓库实现。
+脚本使用普通 `PutObject` 逐个上传文件。目录发布中途失败时，已写入的对象需要显式删除。只有使用分片上传时才会产生未合并的分片，自动回收分片需要配置 OSS 生命周期规则。启用版本控制的 Bucket 中，按 key 删除会写入删除标记，历史版本的保留由 Bucket 版本策略控制。[普通上传](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject)、[分片清理](https://www.alibabacloud.com/help/en/oss/user-guide/delete-parts)、[批量删除](https://www.alibabacloud.com/help/en/oss/developer-reference/deletemultipleobjects)
+
+失败时按 `HPC_ATTEMPT_ID` 查找日志。计算日志包含失败阶段和异常堆栈，OSS 请求日志包含操作、目标和服务端请求 ID（若 OSS 已响应），超时日志包含请求序号、期限和已处理字节数。日志会单独记录 manifest、回调和清理结果。凭证过期、OSS 不可用或平台强杀监督进程，都可能造成清理未完成。调用方仍需关闭整单自动重试，并通过 JobId 核对平台终态。
 
 配置回调 URL 后，脚本 POST JSON，并附带 `X-FC-Token` 请求头：
 

@@ -17,20 +17,20 @@ import logging
 import os
 import tempfile
 import time
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, chdir, closing
 from pathlib import Path
 
 import hpc_runtime as runtime
-from algorithm_processing import (
-    _check_disk_space,
-    _download_object,
-    _get_thread_oss_bucket,
-    _reassemble_security_token,
-    _stat_object,
-    _valid_oss_rel_path,
+from hpc_io import (
+    download_object,
+    missing_oss_environment,
+    prepare_work_directory,
+    publish_directory,
+    report_result,
+    stat_object,
+    valid_path,
+    validate_output,
 )
-from hpc_io import clear_prefix, oss_request, report_result, validate_output
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,6 @@ def main() -> int:
     parser.add_argument("--metadata-json", default="{}", help="写入 Zarr 的附加元数据 JSON 对象")
     parser.add_argument("--warm-up", action="store_true", help="构建期预热两种输入格式")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.warm_up:
         warm_up()
         return 0
@@ -62,9 +61,7 @@ def main() -> int:
             run_id <= 0 or workers <= 0 or not isinstance(metadata, dict)
             or not imzml_path.endswith(".imzML") or not ibd_path.endswith(".ibd")
             or not output_path.endswith(".zarr") or Path(output_path).name == ".zarr"
-            or not all(_valid_oss_rel_path(path) for path in (
-                imzml_path, ibd_path, output_path, results_prefix,
-            ))
+            or not all(valid_path(path) for path in (imzml_path, ibd_path, results_prefix))
         ):
             raise ValueError("invalid run id, paths, metadata or publish worker count")
         manifest_key = f"{results_prefix}/{run_id}/manifest.json"
@@ -72,72 +69,49 @@ def main() -> int:
     except ValueError as exc:
         logger.error("invalid configuration: %s", exc)
         return 64
-    _reassemble_security_token()
-    missing = [name for name in (
-        "OSS_BUCKET_NAME", "OSS_ENDPOINT_URL", "ALIBABA_CLOUD_ACCESS_KEY_ID",
-        "ALIBABA_CLOUD_ACCESS_KEY_SECRET", "ALIBABA_CLOUD_SECURITY_TOKEN",
-    ) if not os.environ.get(name)]
+    missing = missing_oss_environment()
     if missing:
         logger.error("missing required environment variables: %s", ", ".join(missing))
         return 64
 
-    runtime.configure_job("conversion", manifest_key, {
+    callback_variable = "RAW_CONVERT_FC_CALLBACK_URL"
+    manifest = {
         "run_id": run_id, "imzml_path": imzml_path, "ibd_path": ibd_path,
         "output_path": output_path, "output_format": None, "output_size": None,
         "output_file_count": None, "is_success": False, "error_type": None,
         "error_message": None, "image_git_sha": os.environ.get("IMAGE_GIT_SHA"),
-    }, "RAW_CONVERT_FC_CALLBACK_URL")
-    started = time.perf_counter()
-    output_format = None
-    output_size = None
-    output_file_count = None
-    try:
-        imzml_meta = _stat_object(imzml_path)
-        ibd_meta = _stat_object(ibd_path)
-        work_parent = Path(os.environ.get("WORK_ROOT", "/tmp")).resolve()
-        work_parent.mkdir(parents=True, exist_ok=True)
-        _check_disk_space(work_parent, imzml_meta["size"] + ibd_meta["size"])
-        work_root = runtime.work_directory(work_parent, f"hpc-imz-to-zarr-{run_id}-")
-        previous = Path.cwd()
-        # MassFlow 导入会在 cwd 创建 logs/，随作业工作目录一起清理。
-        os.chdir(work_root)
-        try:
-            local_imzml = work_root / "input.imzML"
-            _download_object(imzml_path, imzml_meta, str(local_imzml), work_root)
-            # MassFlow 按本地同名推导 ibd，远端 key 可由 --ibd-path 单独指定。
-            _download_object(ibd_path, ibd_meta, str(local_imzml.with_suffix(".ibd")), work_root)
-            result_dir = work_root / "result.zarr"
-            with runtime.calculation():
-                output_format = _convert(local_imzml, result_dir, work_root / "temp", metadata)
-            output_file_count, output_size = _publish_directory(result_dir, output_path, workers)
-        finally:
-            os.chdir(previous)
-        is_success, error_type, error_message = True, None, None
-    except Exception as exc: # pylint: disable=broad-except
-        logger.exception("raw conversion failed: run_id=%s", run_id)
-        is_success, error_type, error_message = False, type(exc).__name__, str(exc)
-
-    manifest = {
-        "run_id": run_id,
-        "imzml_path": imzml_path,
-        "ibd_path": ibd_path,
-        "output_path": output_path,
-        "output_format": output_format,
-        "output_size": output_size if is_success else None,
-        "output_file_count": output_file_count if is_success else None,
-        "is_success": is_success,
-        "error_type": error_type,
-        "error_message": error_message,
-        "image_git_sha": os.environ.get("IMAGE_GIT_SHA"),
-        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    manifest_ok = _report_result(manifest_key, manifest)
+    runtime.configure_job("conversion", manifest_key, manifest, callback_variable)
+    started = time.perf_counter()
+    stage = "inspect_inputs"
+    try:
+        imzml_meta = stat_object(imzml_path)
+        ibd_meta = stat_object(ibd_path)
+        stage = "prepare_workspace"
+        work_root = prepare_work_directory(f"hpc-imz-to-zarr-{run_id}-",
+                                           imzml_meta["size"] + ibd_meta["size"])
+
+        stage = "download_inputs"
+        local_imzml = work_root / "input.imzML"
+        download_object(imzml_meta, local_imzml, work_root)
+        # MassFlow 按本地同名推导 ibd，远端 key 可由 --ibd-path 单独指定。
+        download_object(ibd_meta, local_imzml.with_suffix(".ibd"), work_root)
+        result_dir = work_root / "result.zarr"
+        stage = "calculate"
+        with chdir(work_root), runtime.calculation():
+            manifest["output_format"] = _convert(local_imzml, result_dir, work_root / "temp", metadata)
+        stage = "publish_output"
+        file_count, output_size = publish_directory(result_dir, output_path, workers, clear_existing=True)
+        manifest.update(is_success=True, output_file_count=file_count, output_size=output_size)
+    except Exception as exc: # pylint: disable=broad-except
+        logger.exception("raw conversion failed run_id=%s stage=%s", run_id, stage)
+        manifest.update(error_type=type(exc).__name__, error_message=str(exc))
+
+    manifest_ok = report_result(manifest_key, manifest, "conversion", callback_variable)
     logger.info("raw conversion finished: run_id=%s success=%s format=%s bytes=%s files=%s seconds=%.3f",
-                run_id, is_success, output_format, output_size, output_file_count,
-                time.perf_counter() - started)
-    if not is_success:
-        return 124 if error_type == "HpcTimeout" else 2
-    return 0 if manifest_ok else 3
+                run_id, manifest["is_success"], manifest["output_format"], manifest["output_size"],
+                manifest["output_file_count"], time.perf_counter() - started)
+    return runtime.result_exit_code(manifest, manifest_ok)
 
 
 # ---------------------------------------------------------------------------
@@ -164,49 +138,6 @@ def _convert(local_imzml: Path, output: Path, temp_dir: Path, metadata: dict) ->
         if metadata:
             result.add_metadata(metadata) # pyright: ignore[reportAttributeAccessIssue]
     return output_format
-
-
-# ---------------------------------------------------------------------------
-# OSS 发布与终态上报
-# ---------------------------------------------------------------------------
-
-
-def _publish_directory(source: Path, prefix: str, workers: int) -> tuple[int, int]:
-    """流式遍历目录，最多保留 2 倍 worker 数的任务；发布失败清理部分输出。"""
-    def upload_one(path: Path) -> int:
-        key = prefix + "/" + path.relative_to(source).as_posix()
-        oss_request(_get_thread_oss_bucket().put_object_from_file, key, str(path))
-        return path.stat().st_size
-
-    pending = set()
-    file_count = total_size = 0
-    runtime.allow_output_cleanup(prefix)
-    clear_prefix(prefix)
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        try:
-            for directory, _, filenames in os.walk(source):
-                for filename in filenames:
-                    pending.add(executor.submit(upload_one, Path(directory) / filename))
-                    if len(pending) >= workers * 2:
-                        completed, pending = wait(pending, return_when=FIRST_COMPLETED)
-                        for future in completed:
-                            total_size += future.result()
-                            file_count += 1
-            while pending:
-                completed, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    total_size += future.result()
-                    file_count += 1
-        except Exception:
-            for future in pending:
-                future.cancel()
-            raise
-    return file_count, total_size
-
-
-def _report_result(manifest_key: str, manifest: dict) -> bool:
-    """先写 manifest，再按 FC 的字段回调；回调失败不改变计算终态。"""
-    return report_result(manifest_key, manifest, "conversion", "RAW_CONVERT_FC_CALLBACK_URL")
 
 
 # ---------------------------------------------------------------------------

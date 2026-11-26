@@ -18,19 +18,20 @@ import os
 import random
 import tempfile
 import time
-from contextlib import closing
+from contextlib import chdir, closing
 from pathlib import Path
 
 import hpc_runtime as runtime
-from algorithm_processing import (
-    _check_disk_space,
-    _download_object,
-    _reassemble_security_token,
-    _stat_object,
-    _valid_oss_rel_path,
+from hpc_io import (
+    download_object,
+    missing_oss_environment,
+    prepare_work_directory,
+    publish_directory,
+    report_result,
+    stat_object,
+    valid_path,
+    validate_output,
 )
-from hpc_io import report_result, validate_output
-from imz_to_zarr import _publish_directory
 
 logger = logging.getLogger(__name__)
 PREVIEW_CMAPS = ("viridis", "inferno", "hot")
@@ -46,7 +47,6 @@ def main() -> int:
     parser.add_argument("--mode", choices=("feature", "tic"), default="feature", help="默认 feature，tic 仅绘制 TIC")
     parser.add_argument("--warm-up", action="store_true", help="构建期预热 UMAP、TIC 和随机离子绘图")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.warm_up:
         warm_up()
         return 0
@@ -61,9 +61,7 @@ def main() -> int:
         if (
             file_id <= 0 or workers <= 0
             or not imzml_path.endswith(".imzML") or not ibd_path.endswith(".ibd")
-            or not all(_valid_oss_rel_path(path) for path in (
-                imzml_path, ibd_path, image_dest, results_prefix,
-            ))
+            or not all(valid_path(path) for path in (imzml_path, ibd_path, results_prefix))
         ):
             raise ValueError("invalid file id, paths or publish worker count")
         manifest_key = f"{results_prefix}/{args.mode}/{file_id}/manifest.json"
@@ -71,74 +69,53 @@ def main() -> int:
     except ValueError as exc:
         logger.error("invalid configuration: %s", exc)
         return 64
-    _reassemble_security_token()
-    missing = [name for name in (
-        "OSS_BUCKET_NAME", "OSS_ENDPOINT_URL", "ALIBABA_CLOUD_ACCESS_KEY_ID",
-        "ALIBABA_CLOUD_ACCESS_KEY_SECRET", "ALIBABA_CLOUD_SECURITY_TOKEN",
-    ) if not os.environ.get(name)]
+    missing = missing_oss_environment()
     if missing:
         logger.error("missing required environment variables: %s", ", ".join(missing))
         return 64
 
     callback_variable = "FEATURE_FC_CALLBACK_URL" if args.mode == "feature" else "TIC_FC_CALLBACK_URL"
-    runtime.configure_job("preview", manifest_key, {
+    manifest = {
         "file_id": file_id, "mode": args.mode, "imzml_path": imzml_path, "ibd_path": ibd_path,
         "image_dest": image_dest + "/", "image_path": None, "output_size": None,
         "output_file_count": None, "is_success": False, "error_type": None,
         "error_message": None, "image_git_sha": os.environ.get("IMAGE_GIT_SHA"),
-    }, callback_variable)
-    started = time.perf_counter()
-    preview_info: dict = {}
-    output_size = None
-    output_file_count = None
-    try:
-        imzml_meta = _stat_object(imzml_path)
-        ibd_meta = _stat_object(ibd_path)
-        work_parent = Path(os.environ.get("WORK_ROOT", "/tmp")).resolve()
-        work_parent.mkdir(parents=True, exist_ok=True)
-        _check_disk_space(work_parent, imzml_meta["size"] + ibd_meta["size"])
-        work_root = runtime.work_directory(work_parent, f"hpc-preview-{file_id}-")
-        previous = Path.cwd()
-        # MassFlow 导入会创建 logs/，将其和输入、绘图产物一起放在作业临时目录。
-        os.chdir(work_root)
-        try:
-            local_imzml = work_root / "input.imzML"
-            _download_object(imzml_path, imzml_meta, str(local_imzml), work_root)
-            _download_object(ibd_path, ibd_meta, str(local_imzml.with_suffix(".ibd")), work_root)
-            output = work_root / "images"
-            output.mkdir()
-            with runtime.calculation():
-                preview_info = _generate_preview(local_imzml, output, args.mode, file_id)
-            output_file_count, output_size = _publish_directory(output, image_dest, workers)
-        finally:
-            os.chdir(previous)
-        is_success, error_type, error_message = True, None, None
-    except Exception as exc: # pylint: disable=broad-except
-        logger.exception("preview failed: file_id=%s mode=%s", file_id, args.mode)
-        is_success, error_type, error_message = False, type(exc).__name__, str(exc)
-
-    manifest = {
-        "file_id": file_id,
-        "mode": args.mode,
-        "imzml_path": imzml_path,
-        "ibd_path": ibd_path,
-        "image_dest": image_dest + "/",
-        "image_path": image_dest + "/" if is_success else None,
-        "output_size": output_size if is_success else None,
-        "output_file_count": output_file_count if is_success else None,
-        "is_success": is_success,
-        "error_type": error_type,
-        "error_message": error_message,
-        "image_git_sha": os.environ.get("IMAGE_GIT_SHA"),
-        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        **preview_info,
     }
-    manifest_ok = _report_result(manifest_key, manifest)
+    runtime.configure_job("preview", manifest_key, manifest, callback_variable)
+    started = time.perf_counter()
+    stage = "inspect_inputs"
+    try:
+        imzml_meta = stat_object(imzml_path)
+        ibd_meta = stat_object(ibd_path)
+        stage = "prepare_workspace"
+        work_root = prepare_work_directory(f"hpc-preview-{file_id}-",
+                                           imzml_meta["size"] + ibd_meta["size"])
+
+        stage = "download_inputs"
+        local_imzml = work_root / "input.imzML"
+        download_object(imzml_meta, local_imzml, work_root)
+        download_object(ibd_meta, local_imzml.with_suffix(".ibd"), work_root)
+        output = work_root / "images"
+        output.mkdir()
+        stage = "generate_preview"
+        with chdir(work_root), runtime.calculation():
+            manifest.update(_generate_preview(local_imzml, output, args.mode, file_id))
+        stage = "publish_images"
+        for filename in manifest["images"]:
+            if not (output / filename).is_file():
+                raise FileNotFoundError(f"Preview image was not generated: {filename}")
+        file_count, output_size = publish_directory(output, image_dest, workers, clear_existing=True)
+        manifest.update(is_success=True, image_path=manifest["image_dest"],
+                        output_file_count=file_count, output_size=output_size)
+    except Exception as exc: # pylint: disable=broad-except
+        logger.exception("preview failed file_id=%s mode=%s stage=%s", file_id, args.mode, stage)
+        manifest.update(error_type=type(exc).__name__, error_message=str(exc))
+
+    manifest_ok = report_result(manifest_key, manifest, "preview", callback_variable)
     logger.info("preview finished: file_id=%s mode=%s success=%s files=%s seconds=%.3f",
-                file_id, args.mode, is_success, output_file_count, time.perf_counter() - started)
-    if not is_success:
-        return 124 if error_type == "HpcTimeout" else 2
-    return 0 if manifest_ok else 3
+                file_id, args.mode, manifest["is_success"], manifest["output_file_count"],
+                time.perf_counter() - started)
+    return runtime.result_exit_code(manifest, manifest_ok)
 
 
 # ---------------------------------------------------------------------------
@@ -163,8 +140,12 @@ def _generate_preview(local_imzml: Path, output: Path, mode: str, file_id: int) 
         if mode == "feature" and continuous:
             from massflow.segmentation import plot_umap_image  # pylint: disable=import-outside-toplevel
 
-            # 抽样 10% 拟合，再分批映射全部谱；不写回输入，也不保存分析矩阵。
-            plot_umap_image(dm, output_path=str(output / "preview.jpg"), sample_ratio=0.1)
+            spectrum_count = len(dm.ms)
+            if spectrum_count < 5:
+                raise ValueError("3-D UMAP preview requires at least 5 spectra")
+            # 默认抽样 10%，小数据集保证至少 5 条拟合谱。
+            sample_ratio = max(0.1, 5 / spectrum_count)
+            plot_umap_image(dm, output_path=str(output / "preview.jpg"), sample_ratio=sample_ratio)
             plot_tic_image(dm, output_path=str(output / "preview_2.jpg"),
                            cmap=cmap)
             mz_axis = dm.ms.shared_mz_list
@@ -182,16 +163,6 @@ def _generate_preview(local_imzml: Path, output: Path, mode: str, file_id: int) 
         plot_tic_image(dm, output_path=str(output / "preview.jpg"),
                        cmap=cmap)
         return {"continuous": continuous, "images": ["preview.jpg"], "random_ion_mz": None}
-
-
-# ---------------------------------------------------------------------------
-# 终态上报
-# ---------------------------------------------------------------------------
-
-def _report_result(manifest_key: str, manifest: dict) -> bool:
-    """先发布 manifest，再沿用对应 FC 任务的回调变量和 file_id/image_path 字段。"""
-    callback_variable = "FEATURE_FC_CALLBACK_URL" if manifest["mode"] == "feature" else "TIC_FC_CALLBACK_URL"
-    return report_result(manifest_key, manifest, "preview", callback_variable)
 
 
 # ---------------------------------------------------------------------------

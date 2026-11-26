@@ -39,24 +39,23 @@ if __name__ == "__main__":
     bootstrap(__file__)
 
 import argparse
-import errno
 import logging
 import math
 import os
 import resource
-import shutil
 import sys
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import chdir
 from itertools import islice
 from pathlib import Path
 
 import hpc_runtime as runtime
-import oss2
-from hpc_io import bucket, oss_request, report_result, valid_path
+from hpc_io import download_object, local_files, missing_oss_environment
 from hpc_io import objects as oss_objects
+from hpc_io import prepare_work_directory, report_result, upload_files, valid_path
 
 logger = logging.getLogger()
 
@@ -85,22 +84,7 @@ _ZARR_METADATA_FILES = frozenset({"zarr.json", ".zarray", ".zattrs", ".zgroup", 
 OSS_DOWNLOAD_MAX_WORKERS = 8
 OSS_DOWNLOAD_SUBMIT_BATCH = 64
 OSS_UPLOAD_MAX_WORKERS = 8
-OSS_UPLOAD_SUBMIT_BATCH = 500
-# 系统盘除下载量外预留的空间（UMAP 输出、临时文件与 MassFlow 日志）
-DISK_RESERVE_MB = 1024
 
-
-
-def _reassemble_security_token() -> None:
-    """INSTANT 作业环境变量单值上限 256 字符：STS token 由提交方分块为 OSS_TOKEN_0..n
-    传入时，在 ALIBABA_CLOUD_SECURITY_TOKEN 未设的情况下按序号拼回整段。"""
-    if os.environ.get("ALIBABA_CLOUD_SECURITY_TOKEN"):
-        return
-    parts = []
-    while f"OSS_TOKEN_{len(parts)}" in os.environ:
-        parts.append(os.environ[f"OSS_TOKEN_{len(parts)}"])
-    if parts:
-        os.environ["ALIBABA_CLOUD_SECURITY_TOKEN"] = "".join(parts)
 
 
 def main() -> int:
@@ -113,7 +97,6 @@ def main() -> int:
     parser.add_argument("--source-zarr-path", help="源 zarr 的 OSS 相对路径（也是 OSS key 前缀，算法 run 的 out_path）")
     parser.add_argument("--warm-up", action="store_true", help="镜像构建期预热：用合成数据跑一遍 UMAP，预编译 numba 缓存")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     # --- 构建期预热分支（--warm-up） --------------------------------------------
 
@@ -127,11 +110,7 @@ def main() -> int:
     except ValueError:
         run_id = 0
     oss_prefix = (args.source_zarr_path or "").rstrip("/")
-    if run_id <= 0 or (
-        not oss_prefix.endswith(".zarr")
-        or any(part in {"", ".", ".."} for part in oss_prefix.split("/"))
-        or "\\" in oss_prefix or "\x00" in oss_prefix
-    ):
+    if run_id <= 0 or not (oss_prefix.endswith(".zarr") and valid_path(oss_prefix)):
         logger.error("invalid arguments: run_id=%r source_zarr_path=%r",
                      args.run_id, args.source_zarr_path)
         return 64
@@ -140,29 +119,24 @@ def main() -> int:
     if not valid_path(results_prefix) or manifest_key.startswith(oss_prefix + "/"):
         logger.error("manifest must use a valid prefix outside the source Zarr")
         return 64
-    _reassemble_security_token()
-    missing = [
-        name for name in (
-            "OSS_BUCKET_NAME", "OSS_ENDPOINT_URL",
-            "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
-            "ALIBABA_CLOUD_SECURITY_TOKEN",
-        ) if not os.environ.get(name)
-    ]
+    missing = missing_oss_environment()
     if missing:
         logger.error("missing required environment variables: %s", ", ".join(missing))
         return 64
     logger.info("hpc-clustering: run_id=%s, source=%s", run_id, oss_prefix)
-    runtime.configure_job("clustering", manifest_key, {
+    callback_variable = "CLUSTERING_FC_CALLBACK_URL"
+    manifest = {
         "run_id": run_id, "source_zarr_path": oss_prefix, "is_success": False,
-        "error_type": None, "error_message": None,
+        "error_type": None, "error_message": None, "sampling": None,
         "image_git_sha": os.environ.get("IMAGE_GIT_SHA"),
-    }, "CLUSTERING_FC_CALLBACK_URL")
+    }
+    runtime.configure_job("clustering", manifest_key, manifest, callback_variable)
     # RSS 构成高水位采样尽早启动：覆盖下载重读与 UMAP 分配全程
     _start_memory_sampler()
 
     # --- 作业流水线：列举源 zarr → 并发下载 → UMAP → 增量回传 -------------------
 
-    sampling = None
+    stage = "list_source_zarr"
     try:
         objects = _list_source_objects(oss_prefix)
         if not objects:
@@ -174,7 +148,7 @@ def main() -> int:
 
         # 数组 chunk 级下载排除：只跳排除数组的数据块，元数据仍下载
         download_objects, skipped_files, skipped_bytes = _split_download_objects(objects, oss_prefix)
-        download_size = sum(o["size"] for o in download_objects)
+        download_size = source_size - skipped_bytes
         if skipped_files:
             logger.info(
                 "download exclusion: skip %d chunk files %.2fMB of arrays [%s], "
@@ -185,15 +159,12 @@ def main() -> int:
             )
 
         # 作业只有一块按规格分配的系统盘：目录按 run_id 隔离，空间不足直接失败
-        work_parent = Path(os.environ.get("WORK_ROOT", "/tmp")).resolve()
-        work_parent.mkdir(parents=True, exist_ok=True)
-        _check_disk_space(work_parent, download_size)
-        work_root = runtime.work_directory(work_parent, f"hpc-clustering-{run_id}-")
-        # MassFlow 导入时会在当前目录建 logs/，先切到工作目录再触发导入
-        os.chdir(work_root)
-        local_source = str(work_root / Path(oss_prefix).name)
+        stage = "prepare_workspace"
+        work_root = prepare_work_directory(f"hpc-clustering-{run_id}-", download_size)
+        local_source = work_root / Path(oss_prefix).name
 
-        _download_objects(download_objects, local_source, oss_prefix)
+        stage = "download_source_zarr"
+        _download_objects(download_objects, local_source, oss_prefix, download_size)
         # 下载的 page cache（含未回写脏页）计入 cgroup 配额；趁 UMAP 尚未分配
         # 大块内存前丢弃，避免与后续内存冲击叠加触发 OOM kill
         _drop_file_cache(local_source)
@@ -201,37 +172,39 @@ def main() -> int:
         # 下载后对本地副本做快照，作为增量回传的基线
         before_snapshot = _snapshot_dir(local_source)
 
-        with runtime.calculation():
-            sampling = _run_umap(local_source, work_root)
+        stage = "calculate"
+        with chdir(work_root), runtime.calculation():
+            manifest["sampling"] = _run_umap(str(local_source), work_root)
 
-        # 增量回传：只上传新增/内容变化的文件（UMAP 为追加写，通常只有新增的 group）
+        stage = "prepare_writeback"
+        # 增量回传只上传新增或改写的文件。
         after_snapshot = _snapshot_dir(local_source)
         changed_files = _diff_snapshot(before_snapshot, after_snapshot)
         logger.info("zarr changed files: %d (total %d)", len(changed_files), len(after_snapshot))
         if changed_files:
-            uploaded_files, uploaded_bytes = _upload_files_to_oss(
-                local_source, changed_files, oss_prefix)
+            stage = "write_back_source_zarr"
+            logger.info("Zarr writeback started prefix=%r objects=%s", oss_prefix, len(changed_files))
+            uploaded_files, uploaded_bytes = upload_files(
+                local_source, (local_source / path for path in changed_files),
+                oss_prefix, OSS_UPLOAD_MAX_WORKERS)
             logger.info("incremental upload done: %d files %.2fMB",
                         uploaded_files, uploaded_bytes / 1024 / 1024)
         else:
             logger.info("no changed files, skip upload")
 
-        is_success, error_type, error_message = True, None, None
+        manifest["is_success"] = True
     except Exception as exc: # pylint: disable=broad-except
-        logger.exception("umap analysis failed: run_id=%s", run_id)
-        is_success, error_type, error_message = False, type(exc).__name__, str(exc)
+        logger.exception("umap analysis failed run_id=%s stage=%s", run_id, stage)
+        manifest.update(error_type=type(exc).__name__, error_message=str(exc))
 
     # --- 终态上报与退出码 -------------------------------------------------------
 
-    # manifest 总是上传（未配置回调时的完成标记）；回调可选、尽力而为。
-    # 数据已回传成功时回调失败不能翻转终态。
-    manifest_ok = _write_manifest(run_id, oss_prefix, is_success, error_type, error_message, sampling)
-    _notify_callback(run_id=run_id, is_success=is_success,
-                     error_type=error_type, error_message=error_message)
-    if not is_success:
-        return 124 if error_type == "HpcTimeout" else 2
-    logger.info("umap analysis completed: run_id=%s", run_id)
-    return 0 if manifest_ok else 3
+    manifest.update(peak_rss_mib=_peak_rss_mib(), proc_memory=_proc_memory_mib(),
+                    major_faults=resource.getrusage(resource.RUSAGE_SELF).ru_majflt)
+    manifest_ok = report_result(manifest_key, manifest, "clustering", callback_variable)
+    if manifest["is_success"]:
+        logger.info("umap analysis completed: run_id=%s", run_id)
+    return runtime.result_exit_code(manifest, manifest_ok)
 
 
 # ---------------------------------------------------------------------------
@@ -241,17 +214,13 @@ def main() -> int:
 def _list_source_objects(oss_prefix: str) -> list[dict]:
     """按页列举对象并校验本地映射；元数据内存随对象数增长，不读取对象内容。"""
     objects = []
+    prefix = oss_prefix + "/"
     for obj in oss_objects(oss_prefix):
         if obj.key.endswith("/"):
             continue
-        rel = obj.key[len(oss_prefix) + 1:]
-        if (
-            not obj.key.startswith(f"{oss_prefix}/")
-            or any(part in {"", ".", ".."} for part in rel.split("/"))
-            or "\\" in rel or "\x00" in rel
-        ):
+        if not obj.key.startswith(prefix) or not valid_path(obj.key[len(prefix):]):
             raise ValueError(f"Object key cannot be mapped to a local file: {obj.key!r}")
-        objects.append({"key": obj.key, "size": obj.size, "etag": obj.etag.strip('"')})
+        objects.append({"key": obj.key, "size": obj.size, "etag": obj.etag})
     return objects
 
 
@@ -260,12 +229,10 @@ def _split_download_objects(objects: list[dict], oss_prefix: str) -> tuple[list[
     unsupported = OSS_DOWNLOAD_EXCLUDE_ARRAYS - _UNUSED_ARRAYS
     if unsupported:
         raise ValueError(f"Arrays are not verified safe to exclude: {sorted(unsupported)}")
-    keys = {obj["key"] for obj in objects}
-    has_spectra = any(
-        f"{oss_prefix}/spectra/intensity/{name}" in keys
-        for name in ("zarr.json", ".zarray")
-    )
-    if not OSS_DOWNLOAD_EXCLUDE_ARRAYS or not has_spectra:
+    if not OSS_DOWNLOAD_EXCLUDE_ARRAYS:
+        return objects, 0, 0
+    spectra_metadata = {f"{oss_prefix}/spectra/intensity/{name}" for name in ("zarr.json", ".zarray")}
+    if not any(obj["key"] in spectra_metadata for obj in objects):
         return objects, 0, 0
     kept = []
     skipped_files = skipped_bytes = 0
@@ -283,47 +250,18 @@ def _split_download_objects(objects: list[dict], oss_prefix: str) -> tuple[list[
     return kept, skipped_files, skipped_bytes
 
 
-def _check_disk_space(work_root: Path, download_bytes: int) -> None:
-    """系统盘剩余空间需覆盖下载量加预留；不足时提示调大作业磁盘规格。"""
-    free = shutil.disk_usage(work_root).free
-    needed = download_bytes + DISK_RESERVE_MB * 1024 * 1024
-    if free < needed:
-        raise OSError(errno.ENOSPC, f"{work_root} has {free / 2**20:.0f}MiB free but needs "
-                                    f"{needed / 2**20:.0f}MiB; increase the job system disk size")
-
-
-def _download_objects(objects: list[dict], local_source: str, oss_prefix: str) -> None:
+def _download_objects(objects: list[dict], source_root: Path, oss_prefix: str, total_bytes: int) -> None:
     """8 worker 并发下载；单个对象经 If-Match/大小/ETag 校验后原子替换目标文件。"""
-    source_root = Path(local_source)
     source_root.mkdir(parents=True, exist_ok=True)
     # 临时文件位于 Zarr 之外，避免与合法对象名冲突
     partial_root = source_root.parent / ".download_parts"
     partial_root.mkdir()
 
-    stop_batch = threading.Event()
-
     def download_one(obj: dict) -> int:
-        if stop_batch.is_set():
-            raise RuntimeError("Download batch cancelled after an object failed")
         dst = source_root / obj["key"][len(oss_prefix) + 1:]
         dst.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(dir=partial_root)
-        os.close(fd)
-        tmp = Path(temporary)
-        try:
-            result = oss_request(
-                _get_thread_oss_bucket().get_object_to_file, obj["key"], str(tmp),
-                headers={"If-Match": f'"{obj["etag"]}"'},
-            )
-            st = tmp.stat()
-            if st.st_size != obj["size"] or result.etag != obj["etag"]:
-                raise IOError(f"Source changed during download: {obj['key']}")
-            os.replace(tmp, dst)
-            return st.st_size
-        finally:
-            tmp.unlink(missing_ok=True)
+        return download_object(obj, dst, partial_root)
 
-    total_bytes = sum(obj["size"] for obj in objects)
     done_bytes = done_count = 0
     file_iterator = iter(objects)
     with ThreadPoolExecutor(max_workers=OSS_DOWNLOAD_MAX_WORKERS) as executor:
@@ -332,23 +270,20 @@ def _download_objects(objects: list[dict], local_source: str, oss_prefix: str) -
             if not batch:
                 break
             futures = [executor.submit(download_one, obj) for obj in batch]
-            first_error = None
-            for future in as_completed(futures):
-                try:
+            try:
+                for future in as_completed(futures):
                     done_bytes += future.result()
                     done_count += 1
-                except Exception as exc: #pylint: disable=broad-except
-                    if first_error is None:
-                        first_error = exc
-                        stop_batch.set()
-            if first_error is not None:
-                raise first_error
+            except Exception:
+                for future in futures:
+                    future.cancel()
+                raise
             logger.info("download progress: %d/%d objects, %.2f/%.2fMiB",
                         done_count, len(objects), done_bytes / 2**20, total_bytes / 2**20)
 
 
 
-def _drop_file_cache(root: str) -> None:
+def _drop_file_cache(root: Path) -> None:
     """对本地目录全部文件 posix_fadvise(DONTNEED)，丢弃下载占用的 page cache。
     cgroup 的 memory.max 按 进程 + page cache 总量计费而 peak_rss 只含进程：
     下载 ~4.4GiB 后紧接 UMAP 的大块分配会叠加越限被 OOM kill（2026-10-20 生产
@@ -359,7 +294,7 @@ def _drop_file_cache(root: str) -> None:
         # 本地调试环境无 cgroup 配额压力，直接跳过
         return
     files = 0
-    for path in Path(root).rglob("*"):
+    for path in root.rglob("*"):
         if not path.is_file():
             continue
         fd = os.open(path, os.O_RDONLY)
@@ -479,83 +414,24 @@ def _run_umap(local_source: str, work_dir: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 快照差异、增量回传与终态上报
+# 本地 Zarr 快照与增量差异
 # ---------------------------------------------------------------------------
 
-def _snapshot_dir(root: str) -> dict:
+def _snapshot_dir(root: Path) -> dict:
     """记录目录下所有文件的 {相对路径: (大小, mtime_ns)}，作为增量回传基线。"""
     snapshot = {}
-    for dirpath, _, filenames in os.walk(root):
-        for name in filenames:
-            fp = os.path.join(dirpath, name)
-            st = os.stat(fp)
-            snapshot[os.path.relpath(fp, root)] = (st.st_size, st.st_mtime_ns)
+    for path in local_files(root):
+        st = path.stat()
+        snapshot[path.relative_to(root).as_posix()] = (st.st_size, st.st_mtime_ns)
     return snapshot
 
 
 def _diff_snapshot(before: dict, after: dict) -> list[str]:
     """求出新增或 (大小, mtime) 变化的相对路径。
 
-    同路径被改写的元数据文件（如 .zattrs）也会被捕获；UMAP 为追加写，无需处理删除。
+    同路径被改写的元数据文件（如 .zattrs）也会被捕获。
     """
     return sorted(rel for rel, meta in after.items() if before.get(rel) != meta)
-
-
-def _get_thread_oss_bucket() -> oss2.Bucket:
-    """复用共享 OSS 客户端；网络超时与重试统一管理。"""
-    return bucket()
-
-
-def _upload_files_to_oss(local_root: str, rel_paths: list[str], oss_prefix: str) -> tuple[int, int]:
-    """将本地目录中指定的文件按相对路径并行上传回源 zarr 前缀（结果写回源 zarr）。"""
-    source_root = Path(local_root)
-    normalized_prefix = oss_prefix.strip("/")
-
-    def upload_one(rel_path: str) -> int:
-        local_path = source_root / rel_path
-        object_key = f"{normalized_prefix}/{Path(rel_path).as_posix()}"
-        oss_request(_get_thread_oss_bucket().put_object_from_file, object_key, str(local_path))
-        return local_path.stat().st_size
-
-    uploaded_files = 0
-    uploaded_bytes = 0
-    file_iterator = iter(rel_paths)
-    with ThreadPoolExecutor(max_workers=OSS_UPLOAD_MAX_WORKERS) as executor:
-        while True:
-            batch = list(islice(file_iterator, OSS_UPLOAD_SUBMIT_BATCH))
-            if not batch:
-                break
-            for file_size in executor.map(upload_one, batch):
-                uploaded_files += 1
-                uploaded_bytes += file_size
-    return uploaded_files, uploaded_bytes
-
-
-def _notify_callback(
-    run_id: int,
-    is_success: bool,
-    error_type: str | None = None,
-    error_message: str | None = None,
-) -> bool:
-    """回调主服务 clustering_callback 端点（只携带状态，不带路径/大小）；未配置则跳过。"""
-    callback_url = os.environ.get("CLUSTERING_FC_CALLBACK_URL")
-    if not callback_url:
-        return False
-    body = {
-        "run_id": run_id,
-        "is_success": is_success,
-        "error_type": error_type,
-        "error_message": error_message,
-    }
-    from hpc_io import notify_callback  # pylint: disable=import-outside-toplevel
-    body["attempt_id"] = os.environ["HPC_ATTEMPT_ID"]
-    return notify_callback("CLUSTERING_FC_CALLBACK_URL", body)
-
-
-def _peak_rss_mib() -> float:
-    """进程峰值 RSS（MiB）；macOS 的 ru_maxrss 单位是字节，Linux 是 KiB。"""
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return round(rss / 2**20 if sys.platform == "darwin" else rss / 1024, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +444,12 @@ def _peak_rss_mib() -> float:
 # 采样线程维护的 /proc/self/status 高水位（kB）：VmRSS / RssAnon / RssFile。
 # 采样是下界：瞬时尖峰可能漏采
 _proc_peak = {"VmRSS": 0, "RssAnon": 0, "RssFile": 0}
+
+
+def _peak_rss_mib() -> float:
+    """进程峰值 RSS（MiB）；macOS 的 ru_maxrss 单位是字节，Linux 是 KiB。"""
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(rss / 2**20 if sys.platform == "darwin" else rss / 1024, 1)
 
 
 def _read_status_kb() -> dict[str, int]:
@@ -609,40 +491,6 @@ def _proc_memory_mib() -> dict | None:
         "anon_peak_mib": round(_proc_peak["RssAnon"] / mib, 1),
         "file_peak_mib": round(_proc_peak["RssFile"] / mib, 1),
     }
-
-
-def _write_manifest(
-    run_id: int,
-    oss_prefix: str,
-    is_success: bool,
-    error_type: str | None,
-    error_message: str | None,
-    sampling: dict | None = None,
-) -> bool:
-    """上传终态 manifest.json；未配置回调时它是后端判断作业完成的标记（最后上传）。
-    sampling 为本次 UMAP 采样决策；作业在采样前失败时为 None。"""
-    results_prefix = os.environ.get("OSS_RESULTS_PREFIX", "hpc-clustering").strip("/")
-    manifest = {
-        "run_id": run_id,
-        "source_zarr_path": oss_prefix,
-        "is_success": is_success,
-        "error_type": error_type,
-        "error_message": error_message,
-        # 实测峰值内存：上线后用它复核峰值模型的 815 / 5.2 两个系数
-        "peak_rss_mib": _peak_rss_mib(),
-        # 采样决策：与 peak_rss_mib 并排，供线上复核矩阵预算是否合理
-        "sampling": sampling,
-        # 进程 RSS 构成高水位（INSTANT 容器无 cgroupfs，采不到配额口径）：
-        # anon 峰值与 peak_rss_mib 之差即文件页；复核预算模型先看这组
-        "proc_memory": _proc_memory_mib(),
-        # 主缺页数：fadvise 后重读走磁盘的审计证据（~4.4GiB/4KiB ≈ 百万量级）
-        "major_faults": resource.getrusage(resource.RUSAGE_SELF).ru_majflt,
-        "image_git_sha": os.getenv("IMAGE_GIT_SHA"),
-        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    key = f"{results_prefix}/{run_id}/manifest.json"
-    return report_result(key, manifest, "clustering", "CLUSTERING_FC_CALLBACK_URL",
-                         skip={"callback"})
 
 
 # ---------------------------------------------------------------------------

@@ -31,34 +31,31 @@ if __name__ == "__main__":
     bootstrap(__file__)
 
 import argparse
-import errno
 import json
 import logging
 import os
-import shutil
 import tempfile
-import time
-from concurrent.futures import ThreadPoolExecutor
-from itertools import islice
+from contextlib import ExitStack, chdir, closing
 from pathlib import Path
 
 import hpc_runtime as runtime
-import oss2
-from hpc_io import bucket, oss_request, report_result, validate_output
+from hpc_io import (
+    download_object,
+    missing_oss_environment,
+    prepare_work_directory,
+    publish_directory,
+    report_result,
+    stat_object,
+    valid_path,
+    validate_output,
+)
 
 # 容器依赖由 HPC/image/requirements.txt 安装；本地检查环境可能未安装 pydantic。
-from pydantic import BaseModel, Field, ValidationError  # pylint: disable=E0401 # pyright: ignore[reportMissingImports]
+from pydantic import BaseModel, Field  # pylint: disable=E0401 # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger()
 
-# 上传固定 8 个 worker，分批提交避免一次性排队过多任务。
 OSS_UPLOAD_MAX_WORKERS = 8
-OSS_UPLOAD_SUBMIT_BATCH = 500
-# 系统盘除输入下载量外预留的空间（结果 zarr、管线临时文件与 MassFlow 日志）
-DISK_RESERVE_MB = 1024
-# Preprocessor numba 并行内核的线程上限
-
-
 
 # ---------------------------------------------------------------------------
 # 算法参数模型（与主服务 models/processing_models.py 保持一致）
@@ -122,18 +119,6 @@ class ProcessingAlgorithmsConfig(BaseModel):
     baseline_correction: BaselineCorrectionParams | None = None
 
 
-def _reassemble_security_token() -> None:
-    """INSTANT 作业环境变量单值上限 256 字符：STS token 由提交方分块为 OSS_TOKEN_0..n
-    传入时，在 ALIBABA_CLOUD_SECURITY_TOKEN 未设的情况下按序号拼回整段。"""
-    if os.environ.get("ALIBABA_CLOUD_SECURITY_TOKEN"):
-        return
-    parts = []
-    while f"OSS_TOKEN_{len(parts)}" in os.environ:
-        parts.append(os.environ[f"OSS_TOKEN_{len(parts)}"])
-    if parts:
-        os.environ["ALIBABA_CLOUD_SECURITY_TOKEN"] = "".join(parts)
-
-
 def main() -> int:
     """容器命令行入口；返回进程退出码（见模块 docstring）。"""
 
@@ -147,7 +132,6 @@ def main() -> int:
     parser.add_argument("--metadata-json", default="", help="可选，写入输出 zarr 的附加元数据 JSON 对象")
     parser.add_argument("--warm-up", action="store_true", help="镜像构建期预热：用合成数据跑一遍全算法管线")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     # --- 构建期预热分支（--warm-up） -------------------------------------------
 
@@ -157,178 +141,79 @@ def main() -> int:
 
     # --- 入参与环境变量校验（配置类错误统一退出码 64） ------------------------
 
+    imzml_path = (args.imzml_path or "").rstrip("/")
+    ibd_path = imzml_path.removesuffix(".imzML") + ".ibd"
+    output_path = (args.output_path or "").rstrip("/")
+    results_prefix = os.environ.get("OSS_RESULTS_PREFIX", "hpc-algorithm")
     try:
         run_id = int(args.run_id or "")
-    except ValueError:
-        run_id = 0
-    imzml_path = (args.imzml_path or "").rstrip("/")
-    output_path = (args.output_path or "").rstrip("/")
-    try:
         config = ProcessingAlgorithmsConfig.model_validate_json(args.config_json or "")
-    except ValidationError as exc:
-        logger.error("invalid config_json: %s", exc)
-        config = None
-    metadata: dict | None = {}
-    if args.metadata_json:
-        try:
-            metadata = json.loads(args.metadata_json)
-        except json.JSONDecodeError:
-            logger.error("invalid metadata_json: %r", args.metadata_json)
-            metadata = None
-    if (
-        run_id <= 0
-        or not imzml_path.endswith(".imzML")
-        or not _valid_oss_rel_path(imzml_path)
-        or not _valid_oss_rel_path(output_path)
-        or config is None
-        or not isinstance(metadata, dict)
-    ):
-        logger.error("invalid arguments: run_id=%r imzml_path=%r output_path=%r",
-                     args.run_id, args.imzml_path, args.output_path)
-        return 64
-    results_prefix = os.environ.get("OSS_RESULTS_PREFIX", "hpc-algorithm")
-    manifest_key = f"{results_prefix}/{run_id}/manifest.json"
-    try:
-        if not _valid_oss_rel_path(results_prefix):
-            raise ValueError("invalid manifest prefix")
-        validate_output(output_path, (imzml_path, imzml_path.removesuffix(".imzML") + ".ibd", manifest_key))
+        metadata = json.loads(args.metadata_json or "{}")
+        if (run_id <= 0 or not imzml_path.endswith(".imzML") or not valid_path(imzml_path)
+                or not valid_path(results_prefix) or not isinstance(metadata, dict)):
+            raise ValueError("invalid run id, imzML path, manifest prefix or metadata")
+        manifest_key = f"{results_prefix}/{run_id}/manifest.json"
+        validate_output(output_path, (imzml_path, ibd_path, manifest_key))
     except ValueError as exc:
-        logger.error("invalid output configuration: %s", exc)
+        logger.error("invalid configuration: %s", exc)
         return 64
-    _reassemble_security_token()
-    missing = [
-        name for name in (
-            "OSS_BUCKET_NAME", "OSS_ENDPOINT_URL",
-            "ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET",
-            "ALIBABA_CLOUD_SECURITY_TOKEN",
-        ) if not os.environ.get(name)
-    ]
+    missing = missing_oss_environment()
     if missing:
         logger.error("missing required environment variables: %s", ", ".join(missing))
         return 64
-    ibd_path = imzml_path[: -len(".imzML")] + ".ibd"
     logger.info("hpc-algorithm: run_id=%s, imzml=%s, output=%s", run_id, imzml_path, output_path)
-    runtime.configure_job("algorithm", manifest_key, {
+    callback_variable = "ALGORITHM_FC_CALLBACK_URL"
+    manifest = {
         "run_id": run_id, "imzml_path": imzml_path, "output_path": output_path,
         "output_size": None, "is_success": False, "error_type": None, "error_message": None,
         "image_git_sha": os.environ.get("IMAGE_GIT_SHA"),
-    }, "ALGORITHM_FC_CALLBACK_URL")
+    }
+    runtime.configure_job("algorithm", manifest_key, manifest, callback_variable)
 
     # --- 作业流水线：下载输入 → 预处理管线 → 上传输出 --------------------------
 
+    stage = "inspect_inputs"
     try:
-        imzml_meta = _stat_object(imzml_path)
-        ibd_meta = _stat_object(ibd_path)
+        imzml_meta = stat_object(imzml_path)
+        ibd_meta = stat_object(ibd_path)
         logger.info("source files: imzML %.2fMiB, ibd %.2fMiB",
                     imzml_meta["size"] / 2**20, ibd_meta["size"] / 2**20)
 
         # 作业只有一块按规格分配的系统盘：目录按 run_id 隔离，空间不足直接失败
-        work_parent = Path(os.environ.get("WORK_ROOT", "/tmp")).resolve()
-        work_parent.mkdir(parents=True, exist_ok=True)
-        _check_disk_space(work_parent, imzml_meta["size"] + ibd_meta["size"])
-        work_root = runtime.work_directory(work_parent, f"hpc-algorithm-{run_id}-")
-        # MassFlow 导入时会在当前目录建 logs/，先切到工作目录再触发导入
-        os.chdir(work_root)
+        stage = "prepare_workspace"
+        work_root = prepare_work_directory(f"hpc-algorithm-{run_id}-",
+                                           imzml_meta["size"] + ibd_meta["size"])
         input_dir = work_root / "input"
         input_dir.mkdir()
         temp_dir = work_root / "temp"
         temp_dir.mkdir()
 
-        local_imzml = str(input_dir / Path(imzml_path).name)
+        local_imzml = input_dir / Path(imzml_path).name
         result_dir = work_root / "result.zarr"
-        _download_object(imzml_path, imzml_meta, local_imzml, work_root)
-        _download_object(ibd_path, ibd_meta, str(input_dir / Path(ibd_path).name), work_root)
+        stage = "download_inputs"
+        download_object(imzml_meta, local_imzml, work_root)
+        download_object(ibd_meta, local_imzml.with_suffix(".ibd"), work_root)
 
-        with runtime.calculation():
-            _run_algorithm_pipeline(local_imzml, config, str(result_dir), str(temp_dir), metadata)
+        stage = "calculate"
+        with chdir(work_root), runtime.calculation():
+            _run_algorithm_pipeline(str(local_imzml), config, str(result_dir), str(temp_dir), metadata)
 
-        rel_paths = sorted(
-            path.relative_to(result_dir).as_posix()
-            for path in result_dir.rglob("*") if path.is_file()
-        )
-        runtime.allow_output_cleanup(output_path)
-        uploaded_files, output_size = _upload_files_to_oss(str(result_dir), rel_paths, output_path)
+        stage = "publish_output"
+        uploaded_files, output_size = publish_directory(result_dir, output_path, OSS_UPLOAD_MAX_WORKERS,
+                                                       clear_existing=False)
         logger.info("output upload done: %d files %.2fMiB -> %s",
                     uploaded_files, output_size / 2**20, output_path)
 
-        is_success, error_type, error_message = True, None, None
+        manifest.update(is_success=True, output_size=output_size)
     except Exception as exc: # pylint: disable=broad-except
-        logger.exception("algorithm pipeline failed: run_id=%s", run_id)
-        is_success, error_type, error_message = False, type(exc).__name__, str(exc)
-        output_size = None
+        logger.exception("algorithm pipeline failed run_id=%s stage=%s", run_id, stage)
+        manifest.update(error_type=type(exc).__name__, error_message=str(exc))
     # --- 终态上报与退出码 ------------------------------------------------------
 
-    # manifest 总是上传（未配置回调时的完成标记）；回调可选、尽力而为。
-    # 输出已上传成功时回调失败不能翻转终态。失败回调不带路径与大小。
-    manifest_ok = _write_manifest(run_id, imzml_path, output_path, is_success,
-                                  error_type, error_message, output_size)
-    _notify_callback(
-        run_id=run_id,
-        is_success=is_success,
-        out_path=f"{output_path}/" if is_success else None,
-        output_size=output_size,
-        error_type=error_type,
-        error_message=error_message,
-    )
-    if not is_success:
-        return 124 if error_type == "HpcTimeout" else 2
-    logger.info("algorithm processing completed: run_id=%s", run_id)
-    return 0 if manifest_ok else 3
-
-
-# ---------------------------------------------------------------------------
-# OSS 客户端、输入下载与磁盘检查
-# ---------------------------------------------------------------------------
-
-def _get_thread_oss_bucket() -> oss2.Bucket:
-    """复用共享 OSS 客户端；网络超时与重试统一管理。"""
-    return bucket()
-
-
-def _valid_oss_rel_path(path: str) -> bool:
-    """OSS 相对路径安全校验：非空、无空段/./..、无反斜杠与 NUL。"""
-    return (
-        bool(path)
-        and all(part not in {"", ".", ".."} for part in path.split("/"))
-        and "\\" not in path and "\x00" not in path
-    )
-
-
-def _stat_object(key: str) -> dict:
-    """HEAD 单个输入对象，返回大小与 ETag；对象不存在时报 FileNotFoundError。"""
-    try:
-        result = oss_request(_get_thread_oss_bucket().head_object, key)
-    except oss2.exceptions.NoSuchKey:
-        raise FileNotFoundError(
-            f"Object not found: oss://{os.environ['OSS_BUCKET_NAME']}/{key}") from None
-    return {"key": key, "size": result.content_length, "etag": result.etag}
-
-
-def _check_disk_space(work_root: Path, download_bytes: int) -> None:
-    """系统盘剩余空间需覆盖下载量加预留；不足时提示调大作业磁盘规格。"""
-    free = shutil.disk_usage(work_root).free
-    needed = download_bytes + DISK_RESERVE_MB * 1024 * 1024
-    if free < needed:
-        raise OSError(errno.ENOSPC, f"{work_root} has {free / 2**20:.0f}MiB free but needs "
-                                    f"{needed / 2**20:.0f}MiB; increase the job system disk size")
-
-
-def _download_object(key: str, meta: dict, dst: str, work_dir: Path) -> None:
-    """流式下载单个对象；经 If-Match/大小/ETag 校验后原子替换目标文件，不产生半截文件。"""
-    fd, temporary = tempfile.mkstemp(dir=work_dir)
-    os.close(fd)
-    tmp = Path(temporary)
-    try:
-        result = oss_request(
-            _get_thread_oss_bucket().get_object_to_file, key, str(tmp),
-            headers={"If-Match": f'"{meta["etag"]}"'},
-        )
-        st = tmp.stat()
-        if st.st_size != meta["size"] or result.etag != meta["etag"]:
-            raise IOError(f"Source changed during download: {key}")
-        os.replace(tmp, dst)
-    finally:
-        tmp.unlink(missing_ok=True)
+    manifest_ok = report_result(manifest_key, manifest, "algorithm", callback_variable)
+    if manifest["is_success"]:
+        logger.info("algorithm processing completed: run_id=%s", run_id)
+    return runtime.result_exit_code(manifest, manifest_ok)
 
 
 # ---------------------------------------------------------------------------
@@ -347,164 +232,53 @@ def _run_algorithm_pipeline(
     from massflow.data_manager import MSDataManagerImzML # pylint: disable=import-outside-toplevel
     from massflow.preprocess import Preprocessor # pylint: disable=import-outside-toplevel
 
-    dm = MSDataManagerImzML(filepath=local_imzml)
-    dm.load_head_data()
+    with ExitStack() as stack:
+        dm = stack.enter_context(closing(MSDataManagerImzML(filepath=local_imzml)))
+        dm.load_head_data()
 
-    # 根据输入数据类型和算法配置动态决定输出格式。
-    is_processed = getattr(dm.ms.meta, "processed")
-    is_continuous = getattr(dm.ms.meta, "continuous")
-    task_list = [
-        name for name, algorithm_config in (
-            ("peak_pick", config.peak_pick),
-            ("peak_align", config.peak_align),
-        ) if algorithm_config is not None
-    ]
-    should_output_spectra = (
-        is_processed
-        and "peak_align" not in task_list
-    ) or (
-        is_continuous
-        and "peak_pick" in task_list
-        and "peak_align" not in task_list
-    )
-    output_format = "spectra_zarr" if should_output_spectra else "ion_image_zarr"
-    enabled_algorithms = [
-        name
-        for name, algorithm_config in (
-            ("baseline_correction", config.baseline_correction),
-            ("noise_reduction", config.noise_reduction),
-            ("normalization", config.normalization),
-            ("peak_pick", config.peak_pick),
-            ("peak_align", config.peak_align),
+        is_processed = dm.ms.meta.processed
+        should_output_spectra = config.peak_align is None and (
+            is_processed or (dm.ms.meta.continuous and config.peak_pick is not None)
         )
-        if algorithm_config is not None
-    ]
-    logger.info("pipeline configured: input_type=%s output_format=%s algorithms=%s "
-                "spectrum_count=%d",
-                "processed" if is_processed else "continuous",
-                output_format, enabled_algorithms, len(dm.ms))
-
-    preprocessor = Preprocessor(
-        dm,
-        batch_size=256,
-        output_format=output_format,
-        output_path=result_dir,
-        temp_dir=temp_dir,
-        compute_mean_spectrum=True,
-        compute_tic=True,
-    )
-
-    if config.baseline_correction is not None:
-        preprocessor = preprocessor.baseline_correction(
-            **config.baseline_correction.model_dump()
+        output_format = "spectra_zarr" if should_output_spectra else "ion_image_zarr"
+        preprocessor = Preprocessor(
+            dm,
+            batch_size=256,
+            output_format=output_format,
+            output_path=result_dir,
+            temp_dir=temp_dir,
+            compute_mean_spectrum=True,
+            compute_tic=True,
         )
-    if config.noise_reduction is not None:
-        preprocessor = preprocessor.noise_reduction(
-            **config.noise_reduction.model_dump()
-        )
-    if config.normalization is not None:
-        preprocessor = preprocessor.normalization(
-            **config.normalization.model_dump()
-        )
-    if config.peak_pick is not None:
-        preprocessor = preprocessor.peak_pick(
-            **config.peak_pick.model_dump()
-        )
-    if config.peak_align is not None:
-        preprocessor = preprocessor.peak_align(
-            **config.peak_align.model_dump()
-        )
+        algorithms = [
+            (register, params)
+            for register, params in (
+                (preprocessor.baseline_correction, config.baseline_correction),
+                (preprocessor.noise_reduction, config.noise_reduction),
+                (preprocessor.normalization, config.normalization),
+                (preprocessor.peak_pick, config.peak_pick),
+                (preprocessor.peak_align, config.peak_align),
+            )
+            if params is not None
+        ]
+        logger.info("pipeline configured: input_type=%s output_format=%s algorithms=%s "
+                    "spectrum_count=%d", "processed" if is_processed else "continuous",
+                    output_format, [register.__name__ for register, _ in algorithms], len(dm.ms))
+        for register, params in algorithms:
+            kwargs = params.model_dump()
+            if isinstance(params, PeakAlignParams) and params.reference is not None:
+                import numpy as np  # pylint: disable=import-outside-toplevel
 
-    result_dm = preprocessor.start()
+                reference = np.asarray(params.reference, dtype=np.float64)
+                if reference.ndim != 1 or not reference.size:
+                    raise ValueError("peak_align.reference must be a non-empty 1-D m/z array")
+                kwargs["reference"] = reference
+            register(**kwargs)
 
-    if metadata:
-        # 此处只输出两种 Zarr，均支持 add_metadata；start() 的返回注解包含其他格式。
-        result_dm.add_metadata(metadata) # pyright: ignore[reportAttributeAccessIssue]
-
-    dm.close()
-    result_dm.close()
-
-
-# ---------------------------------------------------------------------------
-# 输出上传、失败清理与终态上报
-# ---------------------------------------------------------------------------
-
-def _upload_files_to_oss(local_root: str, rel_paths: list[str], oss_prefix: str) -> tuple[int, int]:
-    """将本地目录中指定的文件按相对路径并行上传到 OSS 输出前缀。"""
-    source_root = Path(local_root)
-    normalized_prefix = oss_prefix.strip("/")
-
-    def upload_one(rel_path: str) -> int:
-        local_path = source_root / rel_path
-        object_key = f"{normalized_prefix}/{Path(rel_path).as_posix()}"
-        oss_request(_get_thread_oss_bucket().put_object_from_file, object_key, str(local_path))
-        return local_path.stat().st_size
-
-    uploaded_files = 0
-    uploaded_bytes = 0
-    file_iterator = iter(rel_paths)
-    with ThreadPoolExecutor(max_workers=OSS_UPLOAD_MAX_WORKERS) as executor:
-        while True:
-            batch = list(islice(file_iterator, OSS_UPLOAD_SUBMIT_BATCH))
-            if not batch:
-                break
-            for file_size in executor.map(upload_one, batch):
-                uploaded_files += 1
-                uploaded_bytes += file_size
-    return uploaded_files, uploaded_bytes
-
-
-
-def _notify_callback(
-    run_id: int,
-    is_success: bool,
-    out_path: str | None = None,
-    output_size: int | None = None,
-    error_type: str | None = None,
-    error_message: str | None = None,
-) -> bool:
-    """回调主服务 algorithm 端点（成功带路径与大小）；未配置则跳过。"""
-    callback_url = os.environ.get("ALGORITHM_FC_CALLBACK_URL")
-    if not callback_url:
-        return False
-    body = {
-        "run_id": run_id,
-        "is_success": is_success,
-        "out_path": out_path,
-        "output_size": output_size,
-        "error_type": error_type,
-        "error_message": error_message,
-    }
-    from hpc_io import notify_callback  # pylint: disable=import-outside-toplevel
-    body["attempt_id"] = os.environ["HPC_ATTEMPT_ID"]
-    return notify_callback("ALGORITHM_FC_CALLBACK_URL", body)
-
-
-def _write_manifest(
-    run_id: int,
-    imzml_path: str,
-    output_path: str,
-    is_success: bool,
-    error_type: str | None,
-    error_message: str | None,
-    output_size: int | None,
-) -> bool:
-    """上传终态 manifest.json；未配置回调时它是后端判断作业完成的标记（最后上传）。"""
-    results_prefix = os.environ.get("OSS_RESULTS_PREFIX", "hpc-algorithm").strip("/")
-    manifest = {
-        "run_id": run_id,
-        "imzml_path": imzml_path,
-        "output_path": output_path,
-        "is_success": is_success,
-        "error_type": error_type,
-        "error_message": error_message,
-        "output_size": output_size,
-        "image_git_sha": os.getenv("IMAGE_GIT_SHA"),
-        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-    key = f"{results_prefix}/{run_id}/manifest.json"
-    return report_result(key, manifest, "algorithm", "ALGORITHM_FC_CALLBACK_URL",
-                         skip={"callback"})
+        result_dm = stack.enter_context(closing(preprocessor.start()))
+        if metadata:
+            # 此处只输出两种 Zarr，均支持 add_metadata；start() 的返回注解包含其他格式。
+            result_dm.add_metadata(metadata)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 # ---------------------------------------------------------------------------
