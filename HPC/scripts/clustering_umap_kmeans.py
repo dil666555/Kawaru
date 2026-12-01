@@ -509,8 +509,8 @@ def _write_synthetic_zarr(path: Path) -> Path:
                            width=width, height=height, include_spectra=True)
     for y in range(1, height + 1):
         for x in range(1, width + 1):
-            writer.add_spectrum(rng.random(mz.size, dtype=np.float32) + (x > width // 2),
-                                (x, y, 1), mz)
+            writer.add_spectrum(mz, rng.random(mz.size, dtype=np.float32) + (x > width // 2),
+                                (x, y, 1))
     writer.finalize()
     writer.close()
     return path
