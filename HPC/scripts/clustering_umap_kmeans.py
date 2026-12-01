@@ -49,6 +49,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import chdir
+from fractions import Fraction
 from itertools import islice
 from pathlib import Path
 
@@ -59,12 +60,11 @@ from hpc_io import prepare_work_directory, report_result, upload_files, valid_pa
 
 logger = logging.getLogger()
 
-# 基于基准作业峰值 RSS 的内存预算模型：
-#     peak_mib ≈ UMAP_MEM_BASE_MB + UMAP_MEM_PER_MATRIX_MB × M
-# M 为实际拟合的 float32 矩阵大小，单位 MiB。大矩阵仍需用作业 manifest 校验。
-UMAP_MEM_BASE_MB = 1024
-UMAP_MEM_PER_MATRIX_MB = 3.3
-UMAP_MEMORY_SAFETY = 0.85
+# 峰值 RSS = 固定开销 + 放大系数 × 实际拟合的 float32 矩阵大小（MiB）。
+# 同一模型覆盖已成功的全量和抽样基准作业。大矩阵仍需用 manifest 校验。
+UMAP_FIT_BASE_MIB = 1200
+UMAP_FIT_MULTIPLIER = Fraction("2.8")
+UMAP_MEMORY_SAFETY = Fraction("0.95")
 # 下载时跳过数据 chunk 的数组（zarr 根内相对路径）。
 # ion_image/intensity 是与 spectra/intensity 相同数据的 ion-major 副本：UMAP 流程只读
 # spectra 视图与 axes/mz、axes/coordinates，但 reader 打开时的布局校验要求 ion_image
@@ -332,14 +332,14 @@ def _available_memory_mb() -> int:
 
 
 def matrix_budget_mib(memory_mib: int) -> int:
-    """以作业内存反推允许拟合的矩阵大小，两者均为 MiB。"""
-    return max(0, math.floor((memory_mib * UMAP_MEMORY_SAFETY - UMAP_MEM_BASE_MB)
-                             / UMAP_MEM_PER_MATRIX_MB))
+    """按作业内存反推全量和抽样共用的拟合矩阵预算，单位 MiB。"""
+    usable_mib = memory_mib * UMAP_MEMORY_SAFETY
+    return max(0, (usable_mib - UMAP_FIT_BASE_MIB) // UMAP_FIT_MULTIPLIER)
 
 
 def _matrix_budget_mb() -> int:
     """全量矩阵预算（MiB）：UMAP_FULL_MATRIX_MB 为正值时直接生效（固定预算）；
-    未设或非正值时按可用内存反推：预算 = (内存 × 0.85 − 底座) / 放大系数。
+    未设或非正值时按可用内存反推：预算 = (内存 × 安全系数 − 底座) / 放大系数。
     """
     raw = os.environ.get("UMAP_FULL_MATRIX_MB", "")
     if raw:
@@ -357,6 +357,7 @@ def _matrix_budget_mb() -> int:
 def select_umap_sampling(n_pixels: int, n_features: int) -> dict:
     """按内存预算计算拟合矩阵大小，仅使用谱数量和共享 m/z 轴长度。"""
     row_bytes = 4 * n_features
+    full_matrix_bytes = n_pixels * row_bytes
     budget_mb = _matrix_budget_mb()
     sample_count = min(n_pixels, budget_mb * 2**20 // row_bytes)
     ratio = sample_count / n_pixels
@@ -365,13 +366,13 @@ def select_umap_sampling(n_pixels: int, n_features: int) -> dict:
         ratio = math.nextafter(ratio, 0.0)
     logger.info(
         "UMAP pixels=%d features=%d full=%.2fMiB budget=%dMiB samples=%d ratio=%.6f sample=%.2fMiB",
-        n_pixels, n_features, n_pixels * row_bytes / 2**20, budget_mb,
+        n_pixels, n_features, full_matrix_bytes / 2**20, budget_mb,
         sample_count, ratio, sample_count * row_bytes / 2**20,
     )
     return {
         "pixels": n_pixels,
         "features": n_features,
-        "full_matrix_mib": round(n_pixels * row_bytes / 2**20, 2),
+        "full_matrix_mib": round(full_matrix_bytes / 2**20, 2),
         "budget_mib": budget_mb,
         "samples": sample_count,
         "ratio": ratio,
