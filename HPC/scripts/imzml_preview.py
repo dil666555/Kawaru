@@ -1,6 +1,6 @@
 """HPC 上传后 imzML 预览作业，迁移 FC 的 feature 和 TIC 两种任务。
 
-feature 模式：continuous 数据生成 UMAP、TIC、随机离子图，否则仅生成 TIC。
+feature 模式：continuous 数据能拟合至少 10% 且不少于 5 条谱时生成 UMAP、TIC、随机离子图，否则仅生成 TIC。
 tic 模式：仅生成 TIC。输入顺序流式下载到本地，图片通过 OSS SDK 并发发布。
 终态写入 manifest，可选通过 FEATURE_FC_CALLBACK_URL / TIC_FC_CALLBACK_URL 回调。
 退出码：0 成功 / 2 绘图或发布失败 / 3 manifest 上传失败 / 124 外层 IO 超时 / 64 配置错误。
@@ -22,6 +22,7 @@ from contextlib import chdir, closing
 from pathlib import Path
 
 import hpc_runtime as runtime
+from clustering_umap_kmeans import select_umap_sampling
 from hpc_io import (
     download_object,
     missing_oss_environment,
@@ -137,32 +138,32 @@ def _generate_preview(local_imzml: Path, output: Path, mode: str, file_id: int) 
         dm.load_head_data()
         continuous = bool(dm.ms.meta.continuous)
         cmap = _pick_cmap(file_id) if mode == "feature" else random.choice(PREVIEW_CMAPS)
+        sampling = None
         if mode == "feature" and continuous:
-            from massflow.segmentation import plot_umap_image  # pylint: disable=import-outside-toplevel
-
             spectrum_count = len(dm.ms)
-            if spectrum_count < 5:
-                raise ValueError("3-D UMAP preview requires at least 5 spectra")
-            # 默认抽样 10%，小数据集保证至少 5 条拟合谱。
-            sample_ratio = max(0.1, 5 / spectrum_count)
-            plot_umap_image(dm, output_path=str(output / "preview.jpg"), sample_ratio=sample_ratio)
-            plot_tic_image(dm, output_path=str(output / "preview_2.jpg"),
-                           cmap=cmap)
             mz_axis = dm.ms.shared_mz_list
-            if mz_axis is None or len(mz_axis) == 0:
-                raise ValueError("shared m/z list is empty; cannot pick a random ion")
-            mz = float(mz_axis[random.randrange(len(mz_axis))])
-            plot_ion_image(dm, mz=mz, mz_tolerance=0.1,
-                           output_path=str(output / "preview_3.jpg"),
-                           structure_only=True, show=False, cmap=cmap)
-            return {
-                "continuous": continuous,
-                "images": ["preview.jpg", "preview_2.jpg", "preview_3.jpg"],
-                "random_ion_mz": mz,
-            }
+            if spectrum_count >= 5 and mz_axis is not None and len(mz_axis) > 0:
+                sampling = select_umap_sampling(spectrum_count, len(mz_axis))
+                if sampling["samples"] >= 5 and sampling["samples"] * 10 >= spectrum_count:
+                    from massflow.segmentation import plot_umap_image  # pylint: disable=import-outside-toplevel
+
+                    plot_umap_image(dm, output_path=str(output / "preview.jpg"),
+                                    sample_ratio=sampling["ratio"])
+                    plot_tic_image(dm, output_path=str(output / "preview_2.jpg"), cmap=cmap)
+                    mz = float(mz_axis[random.randrange(len(mz_axis))])
+                    plot_ion_image(dm, mz=mz, mz_tolerance=0.1,
+                                   output_path=str(output / "preview_3.jpg"),
+                                   structure_only=True, show=False, cmap=cmap)
+                    return {
+                        "continuous": continuous,
+                        "images": ["preview.jpg", "preview_2.jpg", "preview_3.jpg"],
+                        "random_ion_mz": mz,
+                        "sampling": sampling,
+                    }
         plot_tic_image(dm, output_path=str(output / "preview.jpg"),
                        cmap=cmap)
-        return {"continuous": continuous, "images": ["preview.jpg"], "random_ion_mz": None}
+        return {"continuous": continuous, "images": ["preview.jpg"],
+                "random_ion_mz": None, "sampling": sampling}
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +183,7 @@ def warm_up() -> None:
             for storage_mode in ("continuous", "processed"):
                 base = Path(directory) / storage_mode
                 with ImzMLWriter(str(base), mode=storage_mode) as writer:
-                    # 60 条谱确保 10% 抽样后有 6 条训练谱。
+                    # 60 条谱用于预热 UMAP、TIC 和随机离子绘图。
                     for y in range(1, 11):
                         for x in range(1, 7):
                             mz = np.linspace(100, 500, 32 + (x if storage_mode == "processed" else 0))

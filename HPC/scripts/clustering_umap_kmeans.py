@@ -59,14 +59,11 @@ from hpc_io import prepare_work_directory, report_result, upload_files, valid_pa
 
 logger = logging.getLogger()
 
-# 峰值内存模型（实测标定的上包络，全量/抽样两条路径均适用）：
+# 基于基准作业峰值 RSS 的内存预算模型：
 #     peak_mib ≈ UMAP_MEM_BASE_MB + UMAP_MEM_PER_MATRIX_MB × M
-# M 为被拟合矩阵的 MiB（全量=完整矩阵，抽样=样本矩阵）。系数随 massflow/umap
-# 版本锁定（当前 0.1.2 / 0.5.12）；升级依赖后用 manifest 里的 peak_rss_mib 复核。
-UMAP_MEM_BASE_MB = 815
-UMAP_MEM_PER_MATRIX_MB = 5.2
-# 自动模式的安全系数：只按可用内存的 85% 反推矩阵预算，余量吸收标定平台差异、
-# 运行噪声（实测 ±4%）与高维数据的固定读取瞬态。
+# M 为实际拟合的 float32 矩阵大小，单位 MiB。大矩阵仍需用作业 manifest 校验。
+UMAP_MEM_BASE_MB = 1024
+UMAP_MEM_PER_MATRIX_MB = 3.3
 UMAP_MEMORY_SAFETY = 0.85
 # 下载时跳过数据 chunk 的数组（zarr 根内相对路径）。
 # ion_image/intensity 是与 spectra/intensity 相同数据的 ion-major 副本：UMAP 流程只读
@@ -334,6 +331,12 @@ def _available_memory_mb() -> int:
     return 2048
 
 
+def matrix_budget_mib(memory_mib: int) -> int:
+    """以作业内存反推允许拟合的矩阵大小，两者均为 MiB。"""
+    return max(0, math.floor((memory_mib * UMAP_MEMORY_SAFETY - UMAP_MEM_BASE_MB)
+                             / UMAP_MEM_PER_MATRIX_MB))
+
+
 def _matrix_budget_mb() -> int:
     """全量矩阵预算（MiB）：UMAP_FULL_MATRIX_MB 为正值时直接生效（固定预算）；
     未设或非正值时按可用内存反推：预算 = (内存 × 0.85 − 底座) / 放大系数。
@@ -345,31 +348,17 @@ def _matrix_budget_mb() -> int:
             logger.info("matrix budget: UMAP_FULL_MATRIX_MB=%dMiB (fixed)", budget)
             return budget
     available = _available_memory_mb()
-    budget = max(int((available * UMAP_MEMORY_SAFETY - UMAP_MEM_BASE_MB)
-                     / UMAP_MEM_PER_MATRIX_MB), 0)
+    budget = matrix_budget_mib(available)
     logger.info("matrix budget: %dMiB (auto from %dMiB memory, safety=%.2f)",
                 budget, available, UMAP_MEMORY_SAFETY)
     return budget
 
 
-def _select_sample_ratio(dm) -> dict:
-    """使用 load_head_data 已加载的共享 m/z 轴，不加载完整强度矩阵。
-    返回本次采样决策（写入 manifest，与 peak_rss_mib 并排供线上复核预算）。"""
-    if dm.storage_mode != "continuous":
-        raise ValueError("UMAP requires continuous spectra with a shared m/z axis")
-    n_pixels = len(dm.ms)
-    n_features = len(dm.ms.shared_mz_list)
-    if n_pixels < 5 or n_features == 0:
-        raise ValueError("3-D UMAP requires at least 5 spectra and a non-empty m/z axis")
+def select_umap_sampling(n_pixels: int, n_features: int) -> dict:
+    """按内存预算计算拟合矩阵大小，仅使用谱数量和共享 m/z 轴长度。"""
     row_bytes = 4 * n_features
     budget_mb = _matrix_budget_mb()
-    budget_rows = budget_mb * 2**20 // row_bytes
-    if n_pixels <= budget_rows:
-        sample_count = n_pixels
-    else:
-        if budget_rows < 5:
-            raise ValueError("UMAP sample memory budget cannot fit 5 spectra")
-        sample_count = budget_rows
+    sample_count = min(n_pixels, budget_mb * 2**20 // row_bytes)
     ratio = sample_count / n_pixels
     # MassFlow 用 ceil(N * ratio) 计算样本数；避免浮点舍入使预算多出一行。
     if sample_count < n_pixels and math.ceil(n_pixels * ratio) > sample_count:
@@ -388,6 +377,19 @@ def _select_sample_ratio(dm) -> dict:
         "ratio": ratio,
         "sample_matrix_mib": round(sample_count * row_bytes / 2**20, 2),
     }
+
+
+def _select_sample_ratio(dm) -> dict:
+    if dm.storage_mode != "continuous":
+        raise ValueError("UMAP requires continuous spectra with a shared m/z axis")
+    n_pixels = len(dm.ms)
+    n_features = len(dm.ms.shared_mz_list)
+    if n_pixels < 5 or n_features == 0:
+        raise ValueError("3-D UMAP requires at least 5 spectra and a non-empty m/z axis")
+    sampling = select_umap_sampling(n_pixels, n_features)
+    if sampling["samples"] < 5:
+        raise ValueError("UMAP sample memory budget cannot fit 5 spectra")
+    return sampling
 
 
 def _run_umap(local_source: str, work_dir: Path) -> dict:
