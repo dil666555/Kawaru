@@ -249,6 +249,7 @@ def _run_algorithm_pipeline(
             temp_dir=temp_dir,
             compute_mean_spectrum=True,
             compute_tic=True,
+            compute_rms=True,
         )
         algorithms = [
             (register, params)

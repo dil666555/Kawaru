@@ -1,3 +1,3 @@
 oss2==2.19.1
-massflow==0.1.2
+massflow==0.1.3
 pydantic==2.14.1
