@@ -1,0 +1,41 @@
+name: HPC Batch Benchmark Image
+
+on:
+  push:
+    tags: ['hpc-batch-benchmark-*']
+
+permissions:
+  contents: read
+
+env:
+  ACR_REGISTRY: crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com
+  ACR_REPO: crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com/kawaru/sxo
+  BASE_TAG: sha-da52b5ec334bbcc8cf0e4b385ee67f36a885905f
+
+jobs:
+  benchmark-image:
+    if: github.repository == 'dil666555/Kawaru'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: Build and publish benchmark image
+        run: |
+          image="$ACR_REPO:batch-benchmark-$GITHUB_SHA"
+          docker buildx build --platform linux/amd64 --load -t "$image" \
+            --build-arg BASE_IMAGE="$ACR_REPO:$BASE_TAG" \
+            --build-arg GIT_SHA="$GITHUB_SHA" -f - . <<'DOCKERFILE'
+          ARG BASE_IMAGE
+          FROM ${BASE_IMAGE}
+          ARG GIT_SHA
+          ENV IMAGE_GIT_SHA=$GIT_SHA
+          COPY HPC/scripts/test_batch_size.py /app/test_batch_size.py
+          CMD ["python", "/app/test_batch_size.py", "--help"]
+          DOCKERFILE
+          docker run --rm "$image"
+          docker push "$image"
