@@ -42,7 +42,7 @@ jobs:
           docker buildx build --platform linux/amd64 --load -t "$image" \
             --build-arg BASE_IMAGE="$repo:$BASE_TAG" \
             --build-arg GIT_SHA="$GITHUB_SHA" -f - HPC/scripts <<'DOCKERFILE'
-          ARG BASE_IMAGE
+          ARG BASE_IMAGE=scratch
           FROM ${BASE_IMAGE}
           USER root
           COPY umap_memory_calibrate.py /app/umap_memory_calibrate.py

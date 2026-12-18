@@ -34,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import chdir
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -388,28 +389,29 @@ def _wrap_function(module: Any, attr: str, phase: str, tracker: _PhaseMemoryTrac
 
 def _run_single_case(case: CalibrationCase, result_path: Path, *, numba_threads: int | None) -> int:
     """在独立子进程中执行单个合成用例并把测量结果写入 JSON 文件。"""
-    import numba  # pylint: disable=import-outside-toplevel
-    import umap.label_prop as label_prop_mod  # pylint: disable=import-outside-toplevel
-    import umap.umap_ as umap_mod  # pylint: disable=import-outside-toplevel
-    import massflow.segmentation.umap_kmeans as umap_kmeans_mod  # pylint: disable=import-outside-toplevel
-
-    if numba_threads is not None and numba_threads > 0:
-        numba.set_num_threads(min(numba_threads, numba.config.NUMBA_NUM_THREADS))
-
+    resolved_result = result_path.resolve()
     tracker = _PhaseMemoryTracker(interval_seconds=0.05)
     tracker.start()
 
-    # 轻量级阶段打点，不改变 MassFlow / UMAP / PyNNDescent 自身的任何分配行为
-    _wrap_function(umap_kmeans_mod, "_read_umap_sample_matrix", "read_matrix", tracker)
-    _wrap_function(umap_mod, "nearest_neighbors", "nn_descent", tracker)
-    _wrap_function(label_prop_mod, "_anchor_reference", "anchor_pca", tracker)
-    _wrap_function(umap_mod, "recursive_init", "recursive_init", tracker)
-    _wrap_function(umap_mod, "optimize_layout_euclidean", "embed_sgd", tracker)
-    _wrap_function(umap_kmeans_mod, "_transform_unseen_spectra", "transform", tracker)
-
     started = time.perf_counter()
-    with tempfile.TemporaryDirectory(prefix=f"umap-calib-{case.name}-") as work_dir:
-        os.chdir(work_dir)
+    # MassFlow 导入时会在当前工作目录建 logs/；容器 /app 为 root 只读，必须先切到临时目录再导入。
+    with tempfile.TemporaryDirectory(prefix=f"umap-calib-{case.name}-") as work_dir, chdir(work_dir):
+        import numba  # pylint: disable=import-outside-toplevel
+        import umap.label_prop as label_prop_mod  # pylint: disable=import-outside-toplevel
+        import umap.umap_ as umap_mod  # pylint: disable=import-outside-toplevel
+        import massflow.segmentation.umap_kmeans as umap_kmeans_mod  # pylint: disable=import-outside-toplevel
+
+        if numba_threads is not None and numba_threads > 0:
+            numba.set_num_threads(min(numba_threads, numba.config.NUMBA_NUM_THREADS))
+
+        # 轻量级阶段打点，不改变 MassFlow / UMAP / PyNNDescent 自身的任何分配行为
+        _wrap_function(umap_kmeans_mod, "_read_umap_sample_matrix", "read_matrix", tracker)
+        _wrap_function(umap_mod, "nearest_neighbors", "nn_descent", tracker)
+        _wrap_function(label_prop_mod, "_anchor_reference", "anchor_pca", tracker)
+        _wrap_function(umap_mod, "recursive_init", "recursive_init", tracker)
+        _wrap_function(umap_mod, "optimize_layout_euclidean", "embed_sgd", tracker)
+        _wrap_function(umap_kmeans_mod, "_transform_unseen_spectra", "transform", tracker)
+
         tracker.enter("build_manager")
         dm = _build_synthetic_manager(case.n_total, case.n_features, case.seed)
         tracker.exit("build_manager")
@@ -461,7 +463,7 @@ def _run_single_case(case: CalibrationCase, result_path: Path, *, numba_threads:
         "numba_threads": numba.get_num_threads(),
         "major_faults": resource.getrusage(resource.RUSAGE_SELF).ru_majflt,
     }
-    result_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    resolved_result.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
     return 0
 
 
