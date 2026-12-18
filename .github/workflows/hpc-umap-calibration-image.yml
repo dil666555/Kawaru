@@ -1,0 +1,55 @@
+name: HPC UMAP Calibration Image
+
+# 隔离标定镜像：基于已发布的 MassFlow 0.1.4 正式镜像，仅注入合成标定脚本
+# /app/umap_memory_calibrate.py，并在构建期执行 --smoke-test 冒烟验证。
+# 不修改生产 Dockerfile，也不覆盖 test_container 标签。
+# 触发方式：推送匹配 hpc-umap-calib-* 的 git tag。
+on:
+  push:
+    tags: ['hpc-umap-calib-*']
+
+permissions:
+  contents: read
+
+env:
+  ACR_REGISTRY: crpi-y6a776c9l4k3agmh.cn-hongkong.personal.cr.aliyuncs.com
+  BASE_TAG: sha-4c727a0a030f4b51f7783256a1713daf2e396b27
+
+jobs:
+  calibration-image:
+    if: github.repository == 'dil666555/Kawaru'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - name: Check ACR login secrets
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: |
+          : "${ACR_USERNAME:?Add repository secret ACR_USERNAME}"
+          : "${ACR_PASSWORD:?Add repository secret ACR_PASSWORD}"
+      - name: Log in to ACR
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.ACR_REGISTRY }}
+          username: ${{ secrets.ACR_USERNAME }}
+          password: ${{ secrets.ACR_PASSWORD }}
+      - name: Build, smoke-test, and publish isolated calibration image
+        run: |
+          repo="$ACR_REGISTRY/kawaru/sxo"
+          image="$repo:umap-calib-$GITHUB_SHA"
+          docker buildx build --platform linux/amd64 --load -t "$image" \
+            --build-arg BASE_IMAGE="$repo:$BASE_TAG" \
+            --build-arg GIT_SHA="$GITHUB_SHA" -f - HPC/scripts <<'DOCKERFILE'
+          ARG BASE_IMAGE
+          FROM ${BASE_IMAGE}
+          USER root
+          COPY umap_memory_calibrate.py /app/umap_memory_calibrate.py
+          USER appuser
+          ARG GIT_SHA
+          ENV IMAGE_GIT_SHA=$GIT_SHA
+          RUN python /app/umap_memory_calibrate.py --smoke-test
+          DOCKERFILE
+          docker push "$image"
+          echo "Published calibration image: $image"
